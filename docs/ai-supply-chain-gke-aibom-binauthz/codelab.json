@@ -5,7 +5,7 @@
   "mainga": "UA-49880327-14",
   "updated": "2026-12-23T00:13:19+05:30",
   "id": "ai-supply-chain-gke-aibom-binauthz",
-  "duration": 82,
+  "duration": 85,
   "title": "Securing the AI Supply Chain on GKE: Signed Models, Admission Control and a Runtime AI-BOM",
   "authors": "Prakhar Gandhi",
   "summary": "Sign model weights with Sigstore, gate them into a container image, enforce admission with Binary Authorization, and inventory what is actually running on GKE with k8s-aibom.",
