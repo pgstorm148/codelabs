@@ -1,0 +1,33 @@
+{
+  "environment": "web",
+  "format": "html",
+  "prefix": "https://storage.googleapis.com",
+  "mainga": "UA-49880327-14",
+  "updated": "2026-12-22T20:48:35+05:30",
+  "id": "ai-supply-chain-gke-aibom-binauthz",
+  "duration": 82,
+  "title": "Securing the AI Supply Chain on GKE: Signed Models, Admission Control and a Runtime AI-BOM",
+  "authors": "Prakhar Gandhi",
+  "summary": "Sign model weights with Sigstore, gate them into a container image, enforce admission with Binary Authorization, and inventory what is actually running on GKE with k8s-aibom.",
+  "source": "ai-supply-chain-gke-codelab.md",
+  "theme": "",
+  "status": [
+    "draft"
+  ],
+  "category": [
+    "cloud",
+    "security",
+    "kubernetes",
+    "ai"
+  ],
+  "tags": [
+    "aibom",
+    "binary-authorization",
+    "gke",
+    "sigstore",
+    "vllm",
+    "web"
+  ],
+  "feedback": "https://github.com/YOUR_ORG/YOUR_REPO/issues",
+  "url": "ai-supply-chain-gke-aibom-binauthz"
+}

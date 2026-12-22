@@ -1,0 +1,637 @@
+summary: Sign model weights with Sigstore, gate them into a container image, enforce admission with Binary Authorization, and inventory what is actually running on GKE with k8s-aibom.
+id: ai-supply-chain-gke-aibom-binauthz
+categories: cloud, security, kubernetes, ai
+tags: gke, binary-authorization, sigstore, aibom, vllm
+environments: Web
+status: Draft
+feedback link: https://github.com/YOUR_ORG/YOUR_REPO/issues
+authors: Prakhar Gandhi
+duration: 85
+
+# Securing the AI Supply Chain on GKE: Signed Models, Admission Control and a Runtime AI-BOM
+
+## Overview
+Duration: 4:00
+
+Your application container is signed. Your base image is scanned. But can you prove that the **model weights** served in production are the exact ones your team approved, and not a swapped or tampered artifact?
+
+A signed container that downloads its model at startup proves nothing about the model. This codelab closes that gap with three layers:
+
+1. **Integrity**: sign the model directory with Sigstore (`model-signing`, OpenSSF Model Signing format) and verify it in a CI-style gate.
+2. **Enforcement**: bake the verified model into an inference image, attest that image with a Cloud KMS key, and let **Binary Authorization** block any image that did not pass the gate.
+3. **Inventory**: run **k8s-aibom** to produce a CycloneDX 1.6 ML-BOM of what AI is actually running in the cluster.
+
+### What you'll build
+
+```
+model files ──► model_signing sign ──► model_signing verify (gate)
+                                              │ pass
+                                              ▼
+                         docker build (model baked in) ──► Artifact Registry
+                                              │
+                                              ▼
+                      Binary Authorization attestation (Cloud KMS key)
+                                              │
+                                              ▼
+               GKE admission: attested digest ✅   tampered image ❌
+                                              │
+                                              ▼
+                         k8s-aibom ──► CycloneDX 1.6 ML-BOM
+```
+
+### What you'll learn
+
+* How to sign and verify a model with Sigstore keyless signing.
+* How to turn a model signature check into an image attestation.
+* How to enforce `REQUIRE_ATTESTATION` with Binary Authorization on GKE.
+* How to install k8s-aibom and export a runtime ML-BOM.
+
+### What you'll need
+
+* A Google Cloud project with billing enabled and the Owner role (or equivalent).
+* A Google account you can sign in with in a browser (for Sigstore keyless signing).
+* Basic familiarity with `gcloud`, `kubectl` and Docker.
+
+<aside class="negative">
+<b>Cost:</b> this lab creates a 2-node <code>n2-standard-4</code> GKE cluster, an Artifact Registry repository and a Cloud KMS key. Run the cleanup step when you finish. New users may be eligible for the Google Cloud free trial.
+</aside>
+
+## Set up your environment
+Duration: 5:00
+
+Open **Cloud Shell** from the Google Cloud console and set your variables.
+
+```bash
+export PROJECT_ID=$(gcloud config get-value project)
+export PROJECT_NUMBER=$(gcloud projects describe $PROJECT_ID --format='value(projectNumber)')
+export REGION=us-central1
+export ZONE=us-central1-a
+export CLUSTER_NAME=ai-supply-chain-demo
+export REPO=ai-models
+export IMAGE=$REGION-docker.pkg.dev/$PROJECT_ID/$REPO/opt-125m-vllm
+export SIGNER=$(gcloud config get-value account)
+
+gcloud config set compute/region $REGION
+gcloud config set compute/zone $ZONE
+```
+
+Enable the APIs this lab uses:
+
+```bash
+gcloud services enable \
+  container.googleapis.com \
+  artifactregistry.googleapis.com \
+  cloudkms.googleapis.com \
+  binaryauthorization.googleapis.com \
+  containeranalysis.googleapis.com
+```
+
+<aside class="positive">
+Sigstore keyless signing uses the public-good Sigstore service (Fulcio and Rekor). There is no Google Cloud API to enable for it.
+</aside>
+
+Create the Artifact Registry repository and let Docker push to it:
+
+```bash
+gcloud artifacts repositories create $REPO \
+  --repository-format=docker \
+  --location=$REGION \
+  --description="Signed AI model inference images"
+
+gcloud auth configure-docker $REGION-docker.pkg.dev --quiet
+```
+
+## Create the GKE cluster
+Duration: 8:00
+
+Create a Standard cluster with Binary Authorization enforcement turned on. The project's default policy allows everything, so nothing is blocked until you change the policy later.
+
+```bash
+gcloud container clusters create $CLUSTER_NAME \
+  --zone=$ZONE \
+  --num-nodes=2 \
+  --machine-type=n2-standard-4 \
+  --workload-pool=$PROJECT_ID.svc.id.goog \
+  --binauthz-evaluation-mode=PROJECT_SINGLETON_POLICY_ENFORCE
+```
+
+<aside class="positive">
+<b>Why n2 and not e2?</b> The vLLM CPU image is built for AVX-512. E2 machines can land on CPUs without it and crash with <code>Illegal instruction</code>. N2 uses Intel Cascade Lake or Ice Lake, which support AVX-512.
+</aside>
+
+Cluster creation takes about 5 minutes. Continue to the next step in a **second Cloud Shell tab** (click **+**) while it runs. Re-run the `export` block from the previous step in the new tab.
+
+When it finishes, connect:
+
+```bash
+gcloud container clusters get-credentials $CLUSTER_NAME --zone=$ZONE
+kubectl get nodes
+```
+
+## Sign the model with Sigstore
+Duration: 10:00
+
+You will sign a small open model, `facebook/opt-125m`, so the lab runs on CPUs.
+
+Create a Python virtual environment and install the tools:
+
+```bash
+python3 -m venv ~/aisc-venv
+source ~/aisc-venv/bin/activate
+pip install --upgrade pip model-signing huggingface_hub
+```
+
+Download the model. Skip the TensorFlow and Flax weights; vLLM only needs the PyTorch files.
+
+```bash
+mkdir -p ~/aisc && cd ~/aisc
+hf download facebook/opt-125m \
+  --local-dir ./model \
+  --exclude "*.h5" "*.msgpack"
+rm -rf ./model/.cache
+ls -lh ./model
+```
+
+<aside class="negative">
+Remove <code>model/.cache</code> before signing. The signature covers every file in the directory, and the Hugging Face download cache is not part of the model.
+</aside>
+
+Sign the directory. Keep the signature **outside** the model directory:
+
+```bash
+model_signing sign ./model --signature ./opt-125m.sig
+```
+
+Cloud Shell has no local browser, so the CLI prints a sign-in URL. Open it, sign in with the Google account in `$SIGNER`, and paste the verification code back into Cloud Shell. Sigstore issues a short-lived certificate for that identity and records the signature in the Rekor transparency log.
+
+Verify the signature against the identity you expect:
+
+```bash
+model_signing verify ./model \
+  --signature ./opt-125m.sig \
+  --identity "$SIGNER" \
+  --identity-provider https://accounts.google.com
+```
+
+<aside class="positive">
+If your installed version rejects <code>--identity-provider</code>, use <code>--identity_provider</code>. Older 1.0.x releases used the underscore spelling. Run <code>model_signing verify --help</code> to check.
+</aside>
+
+### Prove that tampering is detected
+
+Copy the model and flip one byte in the weights:
+
+```bash
+cp -r ./model ./model-tampered
+printf '\x01' | dd of=./model-tampered/pytorch_model.bin bs=1 seek=4096 conv=notrunc
+
+model_signing verify ./model-tampered \
+  --signature ./opt-125m.sig \
+  --identity "$SIGNER" \
+  --identity-provider https://accounts.google.com
+```
+
+Verification fails because the file hash no longer matches the signed manifest. You will use this tampered copy again later.
+
+## Build the inference image behind a verification gate
+Duration: 10:00
+
+Binary Authorization checks **container images**, not model files. To make it enforce model integrity, you bake the verified model into the image and only attest images that passed the signature check.
+
+<aside class="negative">
+<b>Key design point:</b> if a workload downloads weights at startup (from Hugging Face, Cloud Storage or anywhere else), Binary Authorization cannot see them. In production, either bake weights into the image as shown here, or verify them inside the cluster with a tool such as the Sigstore Model Validation Operator.
+</aside>
+
+Create the Dockerfile:
+
+```bash
+cat > Dockerfile <<'EOF'
+ARG VLLM_CPU_IMAGE=public.ecr.aws/q9t5s3a7/vllm-cpu-release-repo:latest
+FROM ${VLLM_CPU_IMAGE}
+
+ARG MODEL_DIR=model
+COPY ${MODEL_DIR}/ /models/opt-125m/
+COPY opt-125m.sig /models/opt-125m.sig
+
+# Never fetch weights from the network at runtime.
+ENV HF_HUB_OFFLINE=1 \
+    TRANSFORMERS_OFFLINE=1 \
+    VLLM_CPU_KVCACHE_SPACE=1
+EOF
+```
+
+<aside class="positive">
+For a production pipeline, pin <code>VLLM_CPU_IMAGE</code> to a specific version tag or digest instead of <code>latest</code>.
+</aside>
+
+Write the gate script. It builds and pushes only if the model verifies:
+
+```bash
+cat > gate-and-build.sh <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+MODEL_DIR="$1"
+TAG="$2"
+
+echo ">> Verifying model signature for ${MODEL_DIR}"
+model_signing verify "./${MODEL_DIR}" \
+  --signature ./opt-125m.sig \
+  --identity "${SIGNER}" \
+  --identity-provider https://accounts.google.com
+
+echo ">> Signature OK. Building ${IMAGE}:${TAG}"
+docker build --build-arg MODEL_DIR="${MODEL_DIR}" -t "${IMAGE}:${TAG}" .
+docker push "${IMAGE}:${TAG}"
+EOF
+chmod +x gate-and-build.sh
+```
+
+Run it for the genuine model:
+
+```bash
+./gate-and-build.sh model v1
+```
+
+Run it for the tampered model. The gate stops it:
+
+```bash
+./gate-and-build.sh model-tampered v1-tampered || echo "Gate blocked the tampered model"
+```
+
+Now simulate an attacker or a careless engineer who skips the gate and pushes the tampered image directly:
+
+```bash
+docker build --build-arg MODEL_DIR=model-tampered -t $IMAGE:v1-tampered .
+docker push $IMAGE:v1-tampered
+```
+
+Record both digests. Binary Authorization works on digests, not tags:
+
+```bash
+export GOOD_DIGEST=$(gcloud artifacts docker images describe $IMAGE:v1 \
+  --format='value(image_summary.digest)')
+export BAD_DIGEST=$(gcloud artifacts docker images describe $IMAGE:v1-tampered \
+  --format='value(image_summary.digest)')
+echo "good: $GOOD_DIGEST"
+echo "bad:  $BAD_DIGEST"
+```
+
+<aside class="positive">
+If Cloud Shell runs out of disk during <code>docker build</code>, run <code>docker system prune -af</code> and retry, or build with Cloud Build (<code>gcloud builds submit</code>).
+</aside>
+
+## Create the attestor and attest the verified image
+Duration: 10:00
+
+Create a Cloud KMS signing key for the attestor:
+
+```bash
+export KEYRING=binauthz-keys
+export KEY=ai-model-attestor-key
+
+gcloud kms keyrings create $KEYRING --location=global
+
+gcloud kms keys create $KEY \
+  --keyring=$KEYRING \
+  --location=global \
+  --purpose=asymmetric-signing \
+  --default-algorithm=ec-sign-p256-sha256
+```
+
+Create the Container Analysis note that will hold attestations:
+
+```bash
+export NOTE_ID=ai-model-attestor-note
+
+curl -sS -X POST \
+  "https://containeranalysis.googleapis.com/v1/projects/$PROJECT_ID/notes/?noteId=$NOTE_ID" \
+  -H "Authorization: Bearer $(gcloud auth print-access-token)" \
+  -H "Content-Type: application/json" \
+  -d '{"attestation": {"hint": {"human_readable_name": "AI model signature gate"}}}'
+```
+
+Allow the Binary Authorization service agent to read attestations on the note:
+
+```bash
+export BINAUTHZ_SA=service-$PROJECT_NUMBER@gcp-sa-binaryauthorization.iam.gserviceaccount.com
+
+curl -sS -X POST \
+  "https://containeranalysis.googleapis.com/v1/projects/$PROJECT_ID/notes/$NOTE_ID:setIamPolicy" \
+  -H "Authorization: Bearer $(gcloud auth print-access-token)" \
+  -H "Content-Type: application/json" \
+  -d "{\"resource\": \"projects/$PROJECT_ID/notes/$NOTE_ID\",
+       \"policy\": {\"bindings\": [{
+         \"role\": \"roles/containeranalysis.notes.occurrences.viewer\",
+         \"members\": [\"serviceAccount:$BINAUTHZ_SA\"]}]}}"
+```
+
+Create the attestor and attach the KMS public key:
+
+```bash
+export ATTESTOR_ID=ai-model-attestor
+
+gcloud container binauthz attestors create $ATTESTOR_ID \
+  --attestation-authority-note=$NOTE_ID \
+  --attestation-authority-note-project=$PROJECT_ID
+
+gcloud beta container binauthz attestors public-keys add \
+  --attestor=$ATTESTOR_ID \
+  --keyversion-project=$PROJECT_ID \
+  --keyversion-location=global \
+  --keyversion-keyring=$KEYRING \
+  --keyversion-key=$KEY \
+  --keyversion=1
+```
+
+Attest **only** the image that passed the gate:
+
+```bash
+gcloud beta container binauthz attestations sign-and-create \
+  --artifact-url="$IMAGE@$GOOD_DIGEST" \
+  --attestor=$ATTESTOR_ID \
+  --attestor-project=$PROJECT_ID \
+  --keyversion-project=$PROJECT_ID \
+  --keyversion-location=global \
+  --keyversion-keyring=$KEYRING \
+  --keyversion-key=$KEY \
+  --keyversion=1
+```
+
+Confirm it exists:
+
+```bash
+gcloud container binauthz attestations list \
+  --attestor=$ATTESTOR_ID --attestor-project=$PROJECT_ID
+```
+
+<aside class="positive">
+In a real pipeline, the gate script and <code>sign-and-create</code> run in the same CI job (for example Cloud Build), under a service account that is the only identity allowed to use the KMS key. Engineers can push images, but they cannot mint attestations.
+</aside>
+
+## Install k8s-aibom
+Duration: 6:00
+
+Install k8s-aibom **before** you lock down admission so you can see its image in the cluster. The CRDs chart is installed first so later Helm upgrades work cleanly.
+
+```bash
+helm install k8s-aibom-crds oci://ghcr.io/googlecloudplatform/charts/k8s-aibom-crds \
+  --version 1.6.2 --namespace k8s-aibom-system --create-namespace
+
+helm install k8s-aibom oci://ghcr.io/googlecloudplatform/charts/k8s-aibom \
+  --version 1.6.2 --namespace k8s-aibom-system
+
+kubectl get pods -n k8s-aibom-system
+```
+
+Check which image the controller runs. You will allowlist its registry path in the policy:
+
+```bash
+kubectl get deploy -n k8s-aibom-system \
+  -o jsonpath='{.items[*].spec.template.spec.containers[*].image}{"\n"}'
+```
+
+Install the `kubectl aibom` plugin (Go is preinstalled in Cloud Shell):
+
+```bash
+go install github.com/GoogleCloudPlatform/k8s-aibom/cmd/kubectl-aibom@latest
+export PATH=$PATH:$(go env GOPATH)/bin
+kubectl aibom --help
+```
+
+Create a namespace for the workload and opt it in. k8s-aibom only inspects namespaces carrying this label:
+
+```bash
+kubectl create namespace inference
+kubectl label namespace inference aibom.k8saibom.dev/enabled=true
+```
+
+## Enforce Binary Authorization
+Duration: 5:00
+
+Write a policy that requires your attestor for every image, except Google-maintained GKE system images (`globalPolicyEvaluationMode: ENABLE`) and the k8s-aibom controller:
+
+```bash
+cat > binauthz-policy.yaml <<EOF
+globalPolicyEvaluationMode: ENABLE
+admissionWhitelistPatterns:
+- namePattern: ghcr.io/googlecloudplatform/**
+defaultAdmissionRule:
+  evaluationMode: REQUIRE_ATTESTATION
+  enforcementMode: ENFORCED_BLOCK_AND_AUDIT_LOG
+  requireAttestationsBy:
+  - projects/$PROJECT_ID/attestors/$ATTESTOR_ID
+EOF
+
+gcloud container binauthz policy import binauthz-policy.yaml
+```
+
+<aside class="negative">
+If the controller image you printed in the previous step is not under <code>ghcr.io/googlecloudplatform/</code>, change <code>namePattern</code> to match it. Otherwise the controller cannot restart once enforcement is on.
+</aside>
+
+Wait about 30 seconds for the policy to propagate.
+
+## Deploy and test admission
+Duration: 10:00
+
+### The tampered image is denied
+
+```bash
+kubectl run tampered-test -n inference --image="$IMAGE@$BAD_DIGEST"
+```
+
+Expected: the request is rejected with an error that says the image was **denied by Binary Authorization** because it has no attestation from `ai-model-attestor`.
+
+### A tag is denied too
+
+```bash
+kubectl run tag-test -n inference --image="$IMAGE:v1"
+```
+
+Attestations are bound to digests. A mutable tag cannot be verified, so it is rejected even though it points at the good image.
+
+### The attested image is admitted
+
+```bash
+cat > inference-deployment.yaml <<EOF
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: secure-inference
+  namespace: inference
+  labels:
+    app: secure-inference
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: secure-inference
+  template:
+    metadata:
+      labels:
+        app: secure-inference
+    spec:
+      containers:
+      - name: vllm-server
+        image: $IMAGE@$GOOD_DIGEST
+        args:
+        - "--model"
+        - "/models/opt-125m"
+        - "--served-model-name"
+        - "opt-125m"
+        - "--dtype"
+        - "float32"
+        ports:
+        - containerPort: 8000
+        resources:
+          requests:
+            cpu: "3"
+            memory: 8Gi
+          limits:
+            memory: 10Gi
+        readinessProbe:
+          httpGet:
+            path: /health
+            port: 8000
+          initialDelaySeconds: 60
+          periodSeconds: 10
+        volumeMounts:
+        - name: dshm
+          mountPath: /dev/shm
+      volumes:
+      - name: dshm
+        emptyDir:
+          medium: Memory
+          sizeLimit: 2Gi
+EOF
+
+kubectl apply -f inference-deployment.yaml
+kubectl rollout status deploy/secure-inference -n inference --timeout=10m
+```
+
+Send a request to confirm the signed model is serving:
+
+```bash
+kubectl port-forward -n inference deploy/secure-inference 8000:8000 >/dev/null 2>&1 &
+sleep 5
+curl -s localhost:8000/v1/completions \
+  -H "Content-Type: application/json" \
+  -d '{"model": "opt-125m", "prompt": "Supply chain security means", "max_tokens": 20}' | jq
+kill %1
+```
+
+Optional: check the denials in Cloud Logging with this query:
+
+```
+resource.type="k8s_cluster"
+protoPayload.response.reason="VIOLATES_POLICY"
+```
+
+## Generate the runtime AI-BOM
+Duration: 7:00
+
+k8s-aibom has been watching the `inference` namespace. List what it found:
+
+```bash
+kubectl aibom summary -n inference
+kubectl get aibom -n inference
+```
+
+Find every vLLM workload in the cluster:
+
+```bash
+kubectl aibom find --runtime vllm -A
+```
+
+View the decoded ML-BOM for the deployment. AIBOM resources are named `<group>-<kind>-<name>`:
+
+```bash
+kubectl aibom view apps-deployment-secure-inference -n inference
+```
+
+Export the CycloneDX 1.6 document as evidence:
+
+```bash
+kubectl get aibom apps-deployment-secure-inference -n inference \
+  -o jsonpath='{.status.bomDocument.inline.data}' | base64 --decode > ai-bom.json
+
+jq '.specVersion, (.components[] | {type, name, version})' ai-bom.json
+```
+
+Check that the BOM is intact:
+
+```bash
+kubectl aibom verify apps-deployment-secure-inference -n inference
+```
+
+Look at the **confidence** column in the summary. Each attribute is marked `declared`, `inferred` or `unresolved`, and records the evidence it was read from. A model loaded from a local path (`/models/opt-125m`) is harder to identify than a Hugging Face model ID. That is why the image digest, which the BOM records and Binary Authorization enforces, is the anchor that ties the inventory back to the signed model.
+
+<aside class="positive">
+k8s-aibom can also mark a model as <i>verified</i> when it checks a Sigstore or OMS signature against trust roots and signer-identity constraints you configure in <code>AIBOMControllerConfig</code> under <code>spec.verification</code>. See the k8s-aibom README for that setup.
+</aside>
+
+## What this proves, and what it doesn't
+Duration: 3:00
+
+| Question an auditor asks | Evidence from this lab |
+|---|---|
+| Who approved these weights? | Sigstore certificate identity plus a Rekor transparency-log entry |
+| Were they modified after approval? | `model_signing verify` hash check, enforced as a CI gate |
+| Can an unapproved model reach production? | Binary Authorization `REQUIRE_ATTESTATION` on the image digest |
+| What AI is actually running right now? | k8s-aibom CycloneDX 1.6 ML-BOM |
+
+Known limits:
+
+* Binary Authorization protects **images**. Weights pulled at runtime bypass it; bake them in or verify them in-cluster.
+* The attestation is only as trustworthy as the pipeline that mints it. Restrict who can use the KMS key.
+* The allowlist pattern exempts the k8s-aibom registry path. Keep allowlists as narrow as possible.
+* Regulatory frameworks (for example the EU AI Act record-keeping duties or the NIST AI RMF) need more than this lab. These artifacts are supporting evidence, not compliance on their own.
+
+## Clean up
+Duration: 3:00
+
+The simplest option is to delete the project. Otherwise, remove each resource:
+
+```bash
+gcloud container clusters delete $CLUSTER_NAME --zone=$ZONE --quiet
+gcloud artifacts repositories delete $REPO --location=$REGION --quiet
+
+gcloud container binauthz attestors delete $ATTESTOR_ID --quiet
+curl -sS -X DELETE \
+  "https://containeranalysis.googleapis.com/v1/projects/$PROJECT_ID/notes/$NOTE_ID" \
+  -H "Authorization: Bearer $(gcloud auth print-access-token)"
+
+cat > default-policy.yaml <<EOF
+globalPolicyEvaluationMode: ENABLE
+defaultAdmissionRule:
+  evaluationMode: ALWAYS_ALLOW
+  enforcementMode: ENFORCED_BLOCK_AND_AUDIT_LOG
+EOF
+gcloud container binauthz policy import default-policy.yaml
+
+gcloud kms keys versions destroy 1 \
+  --key=$KEY --keyring=$KEYRING --location=global --quiet
+
+rm -rf ~/aisc ~/aisc-venv
+```
+
+<aside class="positive">
+Cloud KMS key rings and keys cannot be deleted. Destroying the key version stops billing for it.
+</aside>
+
+## Congratulations
+Duration: 1:00
+
+You built an AI supply chain control loop on Google Cloud:
+
+* **Signed** model weights with Sigstore and caught a one-byte tamper.
+* **Gated** image builds on that signature and attested only verified images.
+* **Enforced** attestation at admission so tampered or tag-referenced images never run.
+* **Inventoried** the running AI workload as a CycloneDX 1.6 ML-BOM.
+
+### Learn more
+
+* [k8s-aibom on GitHub](https://github.com/GoogleCloudPlatform/k8s-aibom)
+* [Sigstore model-transparency (model-signing)](https://github.com/sigstore/model-transparency)
+* [Binary Authorization documentation](https://cloud.google.com/binary-authorization/docs)
+* [vLLM CPU installation](https://docs.vllm.ai/en/stable/getting_started/installation/cpu/)
