@@ -3,8 +3,8 @@ id: ai-supply-chain-gke-aibom-binauthz
 categories: cloud, security, kubernetes, ai
 tags: gke, binary-authorization, sigstore, aibom, vllm
 environments: Web
-status: Draft
-feedback link: https://github.com/YOUR_ORG/YOUR_REPO/issues
+status: Published
+feedback link: https://github.com/pgstorm148/codelabs/issues
 authors: Prakhar Gandhi
 duration: 85
 
