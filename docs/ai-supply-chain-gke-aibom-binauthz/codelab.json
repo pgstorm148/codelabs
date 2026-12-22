@@ -3,7 +3,7 @@
   "format": "html",
   "prefix": "https://storage.googleapis.com",
   "mainga": "UA-49880327-14",
-  "updated": "2026-12-22T20:48:35+05:30",
+  "updated": "2026-12-23T00:13:19+05:30",
   "id": "ai-supply-chain-gke-aibom-binauthz",
   "duration": 82,
   "title": "Securing the AI Supply Chain on GKE: Signed Models, Admission Control and a Runtime AI-BOM",
@@ -12,7 +12,7 @@
   "source": "ai-supply-chain-gke-codelab.md",
   "theme": "",
   "status": [
-    "draft"
+    "published"
   ],
   "category": [
     "cloud",
@@ -28,6 +28,6 @@
     "vllm",
     "web"
   ],
-  "feedback": "https://github.com/YOUR_ORG/YOUR_REPO/issues",
+  "feedback": "https://github.com/pgstorm148/codelabs/issues",
   "url": "ai-supply-chain-gke-aibom-binauthz"
 }
