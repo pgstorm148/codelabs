@@ -378,14 +378,21 @@ kubectl get pods -n k8s-aibom-system
 <pre><code language="language-bash" class="language-bash">kubectl get deploy -n k8s-aibom-system \
   -o jsonpath=&#39;{.items[*].spec.template.spec.containers[*].image}{&#34;\n&#34;}&#39;
 </code></pre>
-<p>Install the <code>kubectl aibom</code> plugin (Go is preinstalled in Cloud Shell):</p>
-<pre><code language="language-bash" class="language-bash">go install github.com/GoogleCloudPlatform/k8s-aibom/cmd/kubectl-aibom@latest
-export PATH=$PATH:$(go env GOPATH)/bin
-kubectl aibom --help
+<p>Build the <code>kubectl aibom</code> plugin from source, at the same version as the controller. Go is preinstalled in Cloud Shell:</p>
+<pre><code language="language-bash" class="language-bash">mkdir -p ~/bin
+git clone --depth 1 --branch v1.6.2 \
+  https://github.com/GoogleCloudPlatform/k8s-aibom.git ~/k8s-aibom
+(cd ~/k8s-aibom &amp;&amp; go build -o ~/bin/kubectl-aibom ./cmd/kubectl-aibom)
+export PATH=$HOME/bin:$PATH
+grep -q &#39;HOME/bin&#39; ~/aisc-env.sh || echo &#39;export PATH=$HOME/bin:$PATH&#39; &gt;&gt; ~/aisc-env.sh
+kubectl aibom --help | head -5
 </code></pre>
+<aside class="special"><p><code>go install ...@latest</code> does not work for this plugin, because the module&#39;s <code>go.mod</code> uses <code>replace</code> directives. Building from a clone avoids that. The plugin is optional: every step below also shows the plain <code>kubectl</code> command. </p>
+</aside>
 <p>Create a namespace for the workload and opt it in. k8s-aibom only inspects namespaces carrying this label:</p>
-<pre><code language="language-bash" class="language-bash">kubectl create namespace inference
-kubectl label namespace inference aibom.k8saibom.dev/enabled=true
+<pre><code language="language-bash" class="language-bash">kubectl create namespace inference --dry-run=client -o yaml | kubectl apply -f -
+kubectl label namespace inference aibom.k8saibom.dev/enabled=true --overwrite
+kubectl get namespace inference --show-labels
 </code></pre>
 
 
@@ -423,11 +430,14 @@ gcloud container binauthz policy import binauthz-policy.yaml
 <h2 is-upgraded>The tampered image is denied</h2>
 <pre><code language="language-bash" class="language-bash">kubectl run tampered-test -n inference --image=&#34;$IMAGE@$BAD_DIGEST&#34;
 </code></pre>
-<p>Expected: the request is rejected with an error that says the image was <strong>denied by Binary Authorization</strong> because it has no attestation from <code>ai-model-attestor</code>.</p>
+<p>Expected: <code>Error from server (VIOLATES_POLICY)</code> ending with:</p>
+<pre><code>denied by attestor projects/PROJECT_ID/attestors/ai-model-attestor:
+No attestations found that were valid and signed by a key trusted by the attestor
+</code></pre>
 <h2 is-upgraded>A tag is denied too</h2>
 <pre><code language="language-bash" class="language-bash">kubectl run tag-test -n inference --image=&#34;$IMAGE:v1&#34;
 </code></pre>
-<p>Attestations are bound to digests. A mutable tag cannot be verified, so it is rejected even though it points at the good image.</p>
+<p>Expected: <code>Expected digest with sha256 scheme, but got tag or malformed digest</code>. Attestations are bound to digests. A mutable tag cannot be verified, so it is rejected even though it points at the good image.</p>
 <h2 is-upgraded>The attested image is admitted</h2>
 <pre><code language="language-bash" class="language-bash">cat &gt; inference-deployment.yaml &lt;&lt;EOF
 apiVersion: apps/v1
@@ -484,6 +494,7 @@ EOF
 kubectl apply -f inference-deployment.yaml
 kubectl rollout status deploy/secure-inference -n inference --timeout=10m
 </code></pre>
+<p>The first start pulls a large image and loads vLLM, so allow 3 to 6 minutes. If the pod stays <code>Pending</code> with <code>Insufficient cpu</code>, lower the CPU request from <code>3</code> to <code>2</code> in the YAML and apply it again.</p>
 <p>Send a request to confirm the signed model is serving:</p>
 <pre><code language="language-bash" class="language-bash">kubectl port-forward -n inference deploy/secure-inference 8000:8000 &gt;/dev/null 2&gt;&amp;1 &amp;
 sleep 5
@@ -508,9 +519,11 @@ protoPayload.response.reason=&#34;VIOLATES_POLICY&#34;
 <pre><code language="language-bash" class="language-bash">kubectl aibom summary -n inference
 kubectl get aibom -n inference
 </code></pre>
-<p>Find every vLLM workload in the cluster:</p>
-<pre><code language="language-bash" class="language-bash">kubectl aibom find --runtime vllm -A
+<p>Find where your image is running, by image name or by digest:</p>
+<pre><code language="language-bash" class="language-bash">kubectl aibom find --image opt-125m-vllm -A
+kubectl aibom find --digest $GOOD_DIGEST -A
 </code></pre>
+<p>If the AIBOM list is empty, wait 30 seconds and try again. The controller needs a moment to process a new workload.</p>
 <p>View the decoded ML-BOM for the deployment. AIBOM resources are named <code><group>-<kind>-<name></code>:</p>
 <pre><code language="language-bash" class="language-bash">kubectl aibom view apps-deployment-secure-inference -n inference
 </code></pre>
@@ -523,8 +536,19 @@ jq &#39;.specVersion, (.components[] | {type, name, version})&#39; ai-bom.json
 <p>Check that the BOM is intact:</p>
 <pre><code language="language-bash" class="language-bash">kubectl aibom verify apps-deployment-secure-inference -n inference
 </code></pre>
-<p>Look at the <strong>confidence</strong> column in the summary. Each attribute is marked <code>declared</code>, <code>inferred</code> or <code>unresolved</code>, and records the evidence it was read from. A model loaded from a local path (<code>/models/opt-125m</code>) is harder to identify than a Hugging Face model ID. That is why the image digest, which the BOM records and Binary Authorization enforces, is the anchor that ties the inventory back to the signed model.</p>
-<aside class="special"><p> k8s-aibom can also mark a model as <em>verified</em> when it checks a Sigstore or OMS signature against trust roots and signer-identity constraints you configure in <code>AIBOMControllerConfig</code> under <code>spec.verification</code>. See the k8s-aibom README for that setup. </p>
+<h2 is-upgraded>Read the summary like an auditor</h2>
+<p>Your summary looks like this:</p>
+<pre><code>NAME                              CATEGORY   RUNTIME  MODELS            CONFIDENCE  SIGNED    READY
+apps-deployment-secure-inference  inference  -        /models/opt-125m  declared    unsigned  True
+</code></pre>
+<p>Each column tells you something:</p>
+<ul>
+<li><strong>CATEGORY </strong><strong><code>inference</code></strong>: k8s-aibom recognized this as an AI inference workload, even though nobody registered it.</li>
+<li><strong>MODELS </strong><strong><code>/models/opt-125m</code></strong><strong>, CONFIDENCE </strong><strong><code>declared</code></strong>: the model identity comes from the workload&#39;s own <code>--model</code> argument. It is what the workload <em>claims</em>, recorded with the evidence it was read from.</li>
+<li><strong>RUNTIME </strong><strong><code>-</code></strong>: the runtime was not attributed, because the image is your own (<code>opt-125m-vllm</code> in Artifact Registry), not a stock <code>vllm/vllm-openai</code> image on the detection allowlist. Custom images are common in production. That is why the image <strong>digest</strong>, which the BOM records, matters more than the name.</li>
+<li><strong>SIGNED </strong><strong><code>unsigned</code></strong>: k8s-aibom has not been given trust roots, so it does not know about your Sigstore signature. The model <em>was</em> verified, by your gate and by Binary Authorization. The inventory and the enforcement are separate controls, and an auditor should see both.</li>
+</ul>
+<aside class="special"><p> To make k8s-aibom mark models as <em>verified</em> itself, configure trust roots and signer-identity constraints in <code>AIBOMControllerConfig</code> under <code>spec.verification</code>. See the k8s-aibom README. Until then, a valid signature without an identity constraint is recorded as <code>signature-valid-unconstrained</code> and never upgrades confidence on its own. </p>
 </aside>
 
 

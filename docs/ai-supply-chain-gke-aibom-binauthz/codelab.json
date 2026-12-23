@@ -3,7 +3,7 @@
   "format": "html",
   "prefix": "https://storage.googleapis.com",
   "mainga": "UA-49880327-14",
-  "updated": "2026-12-23T21:03:52+05:30",
+  "updated": "2026-12-23T21:06:22+05:30",
   "id": "ai-supply-chain-gke-aibom-binauthz",
   "duration": 82,
   "title": "Securing the AI Supply Chain on GKE: Signed Models, Admission Control and a Runtime AI-BOM",

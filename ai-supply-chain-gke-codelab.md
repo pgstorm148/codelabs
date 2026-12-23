@@ -477,19 +477,28 @@ kubectl get deploy -n k8s-aibom-system \
   -o jsonpath='{.items[*].spec.template.spec.containers[*].image}{"\n"}'
 ```
 
-Install the `kubectl aibom` plugin (Go is preinstalled in Cloud Shell):
+Build the `kubectl aibom` plugin from source, at the same version as the controller. Go is preinstalled in Cloud Shell:
 
 ```bash
-go install github.com/GoogleCloudPlatform/k8s-aibom/cmd/kubectl-aibom@latest
-export PATH=$PATH:$(go env GOPATH)/bin
-kubectl aibom --help
+mkdir -p ~/bin
+git clone --depth 1 --branch v1.6.2 \
+  https://github.com/GoogleCloudPlatform/k8s-aibom.git ~/k8s-aibom
+(cd ~/k8s-aibom && go build -o ~/bin/kubectl-aibom ./cmd/kubectl-aibom)
+export PATH=$HOME/bin:$PATH
+grep -q 'HOME/bin' ~/aisc-env.sh || echo 'export PATH=$HOME/bin:$PATH' >> ~/aisc-env.sh
+kubectl aibom --help | head -5
 ```
+
+<aside class="positive">
+<code>go install ...@latest</code> does not work for this plugin, because the module's <code>go.mod</code> uses <code>replace</code> directives. Building from a clone avoids that. The plugin is optional: every step below also shows the plain <code>kubectl</code> command.
+</aside>
 
 Create a namespace for the workload and opt it in. k8s-aibom only inspects namespaces carrying this label:
 
 ```bash
-kubectl create namespace inference
-kubectl label namespace inference aibom.k8saibom.dev/enabled=true
+kubectl create namespace inference --dry-run=client -o yaml | kubectl apply -f -
+kubectl label namespace inference aibom.k8saibom.dev/enabled=true --overwrite
+kubectl get namespace inference --show-labels
 ```
 
 ## Enforce Binary Authorization
@@ -539,7 +548,12 @@ source ~/aisc-env.sh
 kubectl run tampered-test -n inference --image="$IMAGE@$BAD_DIGEST"
 ```
 
-Expected: the request is rejected with an error that says the image was **denied by Binary Authorization** because it has no attestation from `ai-model-attestor`.
+Expected: `Error from server (VIOLATES_POLICY)` ending with:
+
+```
+denied by attestor projects/PROJECT_ID/attestors/ai-model-attestor:
+No attestations found that were valid and signed by a key trusted by the attestor
+```
 
 ### A tag is denied too
 
@@ -547,7 +561,7 @@ Expected: the request is rejected with an error that says the image was **denied
 kubectl run tag-test -n inference --image="$IMAGE:v1"
 ```
 
-Attestations are bound to digests. A mutable tag cannot be verified, so it is rejected even though it points at the good image.
+Expected: `Expected digest with sha256 scheme, but got tag or malformed digest`. Attestations are bound to digests. A mutable tag cannot be verified, so it is rejected even though it points at the good image.
 
 ### The attested image is admitted
 
@@ -608,6 +622,8 @@ kubectl apply -f inference-deployment.yaml
 kubectl rollout status deploy/secure-inference -n inference --timeout=10m
 ```
 
+The first start pulls a large image and loads vLLM, so allow 3 to 6 minutes. If the pod stays `Pending` with `Insufficient cpu`, lower the CPU request from `3` to `2` in the YAML and apply it again.
+
 Send a request to confirm the signed model is serving:
 
 ```bash
@@ -642,11 +658,14 @@ kubectl aibom summary -n inference
 kubectl get aibom -n inference
 ```
 
-Find every vLLM workload in the cluster:
+Find where your image is running, by image name or by digest:
 
 ```bash
-kubectl aibom find --runtime vllm -A
+kubectl aibom find --image opt-125m-vllm -A
+kubectl aibom find --digest $GOOD_DIGEST -A
 ```
+
+If the AIBOM list is empty, wait 30 seconds and try again. The controller needs a moment to process a new workload.
 
 View the decoded ML-BOM for the deployment. AIBOM resources are named `<group>-<kind>-<name>`:
 
@@ -669,10 +688,24 @@ Check that the BOM is intact:
 kubectl aibom verify apps-deployment-secure-inference -n inference
 ```
 
-Look at the **confidence** column in the summary. Each attribute is marked `declared`, `inferred` or `unresolved`, and records the evidence it was read from. A model loaded from a local path (`/models/opt-125m`) is harder to identify than a Hugging Face model ID. That is why the image digest, which the BOM records and Binary Authorization enforces, is the anchor that ties the inventory back to the signed model.
+### Read the summary like an auditor
+
+Your summary looks like this:
+
+```
+NAME                              CATEGORY   RUNTIME  MODELS            CONFIDENCE  SIGNED    READY
+apps-deployment-secure-inference  inference  -        /models/opt-125m  declared    unsigned  True
+```
+
+Each column tells you something:
+
+* **CATEGORY `inference`**: k8s-aibom recognized this as an AI inference workload, even though nobody registered it.
+* **MODELS `/models/opt-125m`, CONFIDENCE `declared`**: the model identity comes from the workload's own `--model` argument. It is what the workload *claims*, recorded with the evidence it was read from.
+* **RUNTIME `-`**: the runtime was not attributed, because the image is your own (`opt-125m-vllm` in Artifact Registry), not a stock `vllm/vllm-openai` image on the detection allowlist. Custom images are common in production. That is why the image **digest**, which the BOM records, matters more than the name.
+* **SIGNED `unsigned`**: k8s-aibom has not been given trust roots, so it does not know about your Sigstore signature. The model *was* verified, by your gate and by Binary Authorization. The inventory and the enforcement are separate controls, and an auditor should see both.
 
 <aside class="positive">
-k8s-aibom can also mark a model as <i>verified</i> when it checks a Sigstore or OMS signature against trust roots and signer-identity constraints you configure in <code>AIBOMControllerConfig</code> under <code>spec.verification</code>. See the k8s-aibom README for that setup.
+To make k8s-aibom mark models as <i>verified</i> itself, configure trust roots and signer-identity constraints in <code>AIBOMControllerConfig</code> under <code>spec.verification</code>. See the k8s-aibom README. Until then, a valid signature without an identity constraint is recorded as <code>signature-valid-unconstrained</code> and never upgrades confidence on its own.
 </aside>
 
 ## What this proves, and what it doesn't
