@@ -40,7 +40,7 @@
 <pre><code>model files ──► model_signing sign ──► model_signing verify (gate)
                                               │ pass
                                               ▼
-                         docker build (model baked in) ──► Artifact Registry
+                         Cloud Build (model baked in) ──► Artifact Registry
                                               │
                                               ▼
                       Binary Authorization attestation (Cloud KMS key)
@@ -71,43 +71,61 @@
       </google-codelab-step>
     
       <google-codelab-step label="Set up your environment" duration="5">
-        <p>Open <strong>Cloud Shell</strong> from the Google Cloud console and set your variables.</p>
-<pre><code language="language-bash" class="language-bash">export PROJECT_ID=$(gcloud config get-value project)
+        <p>Open <strong>Cloud Shell</strong> from the Google Cloud console.</p>
+<p>Write all lab variables to a file, so any new Cloud Shell tab (or a reconnected session) can reload them with one command:</p>
+<pre><code language="language-bash" class="language-bash">cat &gt; ~/aisc-env.sh &lt;&lt;&#39;EOF&#39;
+export PROJECT_ID=$(gcloud config get-value project 2&gt;/dev/null)
 export PROJECT_NUMBER=$(gcloud projects describe $PROJECT_ID --format=&#39;value(projectNumber)&#39;)
 export REGION=us-central1
 export ZONE=us-central1-a
 export CLUSTER_NAME=ai-supply-chain-demo
 export REPO=ai-models
 export IMAGE=$REGION-docker.pkg.dev/$PROJECT_ID/$REPO/opt-125m-vllm
-export SIGNER=$(gcloud config get-value account)
+export SIGNER=$(gcloud config get-value account 2&gt;/dev/null)
+export KEYRING=binauthz-keys
+export KEY=ai-model-attestor-key
+export NOTE_ID=ai-model-attestor-note
+export ATTESTOR_ID=ai-model-attestor
+export BINAUTHZ_SA=service-$PROJECT_NUMBER@gcp-sa-binaryauthorization.iam.gserviceaccount.com
+[ -f ~/aisc-digests.sh ] &amp;&amp; source ~/aisc-digests.sh
+[ -f ~/aisc-venv/bin/activate ] &amp;&amp; source ~/aisc-venv/bin/activate
+true
+EOF
+
+source ~/aisc-env.sh
+echo &#34;Project: $PROJECT_ID | Signer: $SIGNER&#34;
 
 gcloud config set compute/region $REGION
 gcloud config set compute/zone $ZONE
 </code></pre>
+<aside class="warning"><p> Cloud Shell variables do not carry over between tabs or after a disconnect. Every later step starts with <code>source ~/aisc-env.sh</code>. If a command fails with an empty project or image name, run it again. </p>
+</aside>
 <p>Enable the APIs this lab uses:</p>
 <pre><code language="language-bash" class="language-bash">gcloud services enable \
   container.googleapis.com \
   artifactregistry.googleapis.com \
   cloudkms.googleapis.com \
   binaryauthorization.googleapis.com \
-  containeranalysis.googleapis.com
+  containeranalysis.googleapis.com \
+  cloudbuild.googleapis.com
 </code></pre>
 <aside class="special"><p> Sigstore keyless signing uses the public-good Sigstore service (Fulcio and Rekor). There is no Google Cloud API to enable for it. </p>
 </aside>
-<p>Create the Artifact Registry repository and let Docker push to it:</p>
+<p>Create the Artifact Registry repository:</p>
 <pre><code language="language-bash" class="language-bash">gcloud artifacts repositories create $REPO \
   --repository-format=docker \
   --location=$REGION \
   --description=&#34;Signed AI model inference images&#34;
-
-gcloud auth configure-docker $REGION-docker.pkg.dev --quiet
 </code></pre>
 
 
       </google-codelab-step>
     
       <google-codelab-step label="Create the GKE cluster" duration="8">
-        <p>Create a Standard cluster with Binary Authorization enforcement turned on. The project&#39;s default policy allows everything, so nothing is blocked until you change the policy later.</p>
+        <p>Load your lab variables (required in every new Cloud Shell tab):</p>
+<pre><code language="language-bash" class="language-bash">source ~/aisc-env.sh
+</code></pre>
+<p>Create a Standard cluster with Binary Authorization enforcement turned on. The project&#39;s default policy allows everything, so nothing is blocked until you change the policy later.</p>
 <pre><code language="language-bash" class="language-bash">gcloud container clusters create $CLUSTER_NAME \
   --zone=$ZONE \
   --num-nodes=2 \
@@ -117,7 +135,7 @@ gcloud auth configure-docker $REGION-docker.pkg.dev --quiet
 </code></pre>
 <aside class="special"><p><strong>Why n2 and not e2?</strong> The vLLM CPU image is built for AVX-512. E2 machines can land on CPUs without it and crash with <code>Illegal instruction</code>. N2 uses Intel Cascade Lake or Ice Lake, which support AVX-512. </p>
 </aside>
-<p>Cluster creation takes about 5 minutes. Continue to the next step in a <strong>second Cloud Shell tab</strong> (click <strong>+</strong>) while it runs. Re-run the <code>export</code> block from the previous step in the new tab.</p>
+<p>Cluster creation takes about 5 minutes. Continue to the next step in a <strong>second Cloud Shell tab</strong> (click <strong>+</strong>) while it runs. Run <code>source ~/aisc-env.sh</code> in the new tab.</p>
 <p>When it finishes, connect:</p>
 <pre><code language="language-bash" class="language-bash">gcloud container clusters get-credentials $CLUSTER_NAME --zone=$ZONE
 kubectl get nodes
@@ -127,33 +145,40 @@ kubectl get nodes
       </google-codelab-step>
     
       <google-codelab-step label="Sign the model with Sigstore" duration="10">
-        <p>You will sign a small open model, <code>facebook/opt-125m</code>, so the lab runs on CPUs.</p>
+        <p>Load your lab variables (required in every new Cloud Shell tab):</p>
+<pre><code language="language-bash" class="language-bash">source ~/aisc-env.sh
+</code></pre>
+<p>You will sign a small open model, <code>facebook/opt-125m</code>, so the lab runs on CPUs.</p>
 <p>Create a Python virtual environment and install the tools:</p>
 <pre><code language="language-bash" class="language-bash">python3 -m venv ~/aisc-venv
 source ~/aisc-venv/bin/activate
-pip install --upgrade pip model-signing huggingface_hub
+pip install --upgrade pip &#34;model-signing==1.1.1&#34; certifi pyopenssl huggingface_hub
 </code></pre>
-<p>Download the model. Skip the TensorFlow and Flax weights; vLLM only needs the PyTorch files.</p>
+<p>Download only the files vLLM needs: config, tokenizer and PyTorch weights</p>
 <pre><code language="language-bash" class="language-bash">mkdir -p ~/aisc &amp;&amp; cd ~/aisc
 hf download facebook/opt-125m \
   --local-dir ./model \
-  --exclude &#34;*.h5&#34; &#34;*.msgpack&#34;
+  --include &#34;*.json&#34; \
+  --include &#34;*.txt&#34; \
+  --include &#34;pytorch_model.bin&#34;
 rm -rf ./model/.cache
 ls -lh ./model
 </code></pre>
 <aside class="warning"><p> Remove <code>model/.cache</code> before signing. The signature covers every file in the directory, and the Hugging Face download cache is not part of the model. </p>
 </aside>
 <p>Sign the directory. Keep the signature <strong>outside</strong> the model directory:</p>
-<pre><code language="language-bash" class="language-bash">model_signing sign ./model --signature ./opt-125m.sig
+<pre><code language="language-bash" class="language-bash">model_signing sign ./model --signature ./opt-125m.sig --oauth_force_oob
 </code></pre>
 <p>Cloud Shell has no local browser, so the CLI prints a sign-in URL. Open it, sign in with the Google account in <code>$SIGNER</code>, and paste the verification code back into Cloud Shell. Sigstore issues a short-lived certificate for that identity and records the signature in the Rekor transparency log.</p>
+<aside class="warning"><p> Sign in on the Sigstore page with the <strong>same Google account</strong> that <code>$SIGNER</code> prints. If they differ, verification fails with <code>Certificate's SANs do not match</code>. </p>
+</aside>
 <p>Verify the signature against the identity you expect:</p>
 <pre><code language="language-bash" class="language-bash">model_signing verify ./model \
   --signature ./opt-125m.sig \
   --identity &#34;$SIGNER&#34; \
-  --identity-provider https://accounts.google.com
+  --identity_provider https://accounts.google.com
 </code></pre>
-<aside class="special"><p> If your installed version rejects <code>--identity-provider</code>, use <code>--identity_provider</code>. Older 1.0.x releases used the underscore spelling. Run <code>model_signing verify --help</code> to check. </p>
+<aside class="special"><p> The lab pins <code>model-signing</code> 1.1.1. That release imports <code>certifi</code> and <code>pyopenssl</code> without declaring them, so they are installed explicitly. Its flags use underscores (<code>--identity_provider</code>, <code>--oauth_force_oob</code>). </p>
 </aside>
 <h2 is-upgraded>Prove that tampering is detected</h2>
 <p>Copy the model and flip one byte in the weights:</p>
@@ -163,7 +188,7 @@ printf &#39;\x01&#39; | dd of=./model-tampered/pytorch_model.bin bs=1 seek=4096 
 model_signing verify ./model-tampered \
   --signature ./opt-125m.sig \
   --identity &#34;$SIGNER&#34; \
-  --identity-provider https://accounts.google.com
+  --identity_provider https://accounts.google.com
 </code></pre>
 <p>Verification fails because the file hash no longer matches the signed manifest. You will use this tampered copy again later.</p>
 
@@ -171,9 +196,25 @@ model_signing verify ./model-tampered \
       </google-codelab-step>
     
       <google-codelab-step label="Build the inference image behind a verification gate" duration="10">
-        <p>Binary Authorization checks <strong>container images</strong>, not model files. To make it enforce model integrity, you bake the verified model into the image and only attest images that passed the signature check.</p>
+        <p>Load your lab variables (required in every new Cloud Shell tab):</p>
+<pre><code language="language-bash" class="language-bash">source ~/aisc-env.sh
+</code></pre>
+<p>Binary Authorization checks <strong>container images</strong>, not model files. To make it enforce model integrity, you bake the verified model into the image and only attest images that passed the signature check.</p>
 <aside class="warning"><p><strong>Key design point:</strong> if a workload downloads weights at startup (from Hugging Face, Cloud Storage or anywhere else), Binary Authorization cannot see them. In production, either bake weights into the image as shown here, or verify them inside the cluster with a tool such as the Sigstore Model Validation Operator. </p>
 </aside>
+<p>You build the image with <strong>Cloud Build</strong>, which runs on Google&#39;s infrastructure and pushes straight to Artifact Registry. This avoids Cloud Shell disk limits and networks that block pushes from Cloud Shell.</p>
+<p>Allow the Cloud Build service account to push images and write logs:</p>
+<pre><code language="language-bash" class="language-bash">cd ~/aisc
+CB_SA=$(gcloud builds get-default-service-account \
+  --format=&#39;value(serviceAccountEmail)&#39; | sed &#39;s|.*/||&#39;)
+gcloud projects add-iam-policy-binding $PROJECT_ID \
+  --member=&#34;serviceAccount:$CB_SA&#34; --role=roles/artifactregistry.writer \
+  --condition=None --quiet &gt; /dev/null
+gcloud projects add-iam-policy-binding $PROJECT_ID \
+  --member=&#34;serviceAccount:$CB_SA&#34; --role=roles/logging.logWriter \
+  --condition=None --quiet &gt; /dev/null
+echo &#34;Cloud Build service account: $CB_SA&#34;
+</code></pre>
 <p>Create the Dockerfile:</p>
 <pre><code language="language-bash" class="language-bash">cat &gt; Dockerfile &lt;&lt;&#39;EOF&#39;
 ARG VLLM_CPU_IMAGE=public.ecr.aws/q9t5s3a7/vllm-cpu-release-repo:latest
@@ -191,7 +232,15 @@ EOF
 </code></pre>
 <aside class="special"><p> For a production pipeline, pin <code>VLLM_CPU_IMAGE</code> to a specific version tag or digest instead of <code>latest</code>. </p>
 </aside>
-<p>Write the gate script. It builds and pushes only if the model verifies:</p>
+<p>Create the Cloud Build config. It takes the model folder and the image tag as inputs:</p>
+<pre><code language="language-bash" class="language-bash">cat &gt; cloudbuild.yaml &lt;&lt;&#39;EOF&#39;
+steps:
+- name: gcr.io/cloud-builders/docker
+  args: [&#39;build&#39;, &#39;--build-arg&#39;, &#39;MODEL_DIR=${_MODEL_DIR}&#39;, &#39;-t&#39;, &#39;${_IMAGE}:${_TAG}&#39;, &#39;.&#39;]
+images: [&#39;${_IMAGE}:${_TAG}&#39;]
+EOF
+</code></pre>
+<p>Write the gate script. It submits a build only if the model signature verifies:</p>
 <pre><code language="language-bash" class="language-bash">cat &gt; gate-and-build.sh &lt;&lt;&#39;EOF&#39;
 #!/usr/bin/env bash
 set -euo pipefail
@@ -202,40 +251,48 @@ echo &#34;&gt;&gt; Verifying model signature for ${MODEL_DIR}&#34;
 model_signing verify &#34;./${MODEL_DIR}&#34; \
   --signature ./opt-125m.sig \
   --identity &#34;${SIGNER}&#34; \
-  --identity-provider https://accounts.google.com
+  --identity_provider https://accounts.google.com
 
-echo &#34;&gt;&gt; Signature OK. Building ${IMAGE}:${TAG}&#34;
-docker build --build-arg MODEL_DIR=&#34;${MODEL_DIR}&#34; -t &#34;${IMAGE}:${TAG}&#34; .
-docker push &#34;${IMAGE}:${TAG}&#34;
+echo &#34;&gt;&gt; Signature OK. Building ${IMAGE}:${TAG} with Cloud Build&#34;
+gcloud builds submit --config cloudbuild.yaml \
+  --substitutions=_MODEL_DIR=&#34;${MODEL_DIR}&#34;,_IMAGE=&#34;${IMAGE}&#34;,_TAG=&#34;${TAG}&#34; .
 EOF
 chmod +x gate-and-build.sh
 </code></pre>
-<p>Run it for the genuine model:</p>
+<p>Run it for the genuine model. The first build pulls the vLLM CPU base image, so it takes about 5 to 10 minutes:</p>
 <pre><code language="language-bash" class="language-bash">./gate-and-build.sh model v1
 </code></pre>
-<p>Run it for the tampered model. The gate stops it:</p>
+<p>Look for <code>Verification succeeded</code> followed by <code>STATUS: SUCCESS</code>.</p>
+<p>Run it for the tampered model. The gate stops it before any build starts:</p>
 <pre><code language="language-bash" class="language-bash">./gate-and-build.sh model-tampered v1-tampered || echo &#34;Gate blocked the tampered model&#34;
 </code></pre>
 <p>Now simulate an attacker or a careless engineer who skips the gate and pushes the tampered image directly:</p>
-<pre><code language="language-bash" class="language-bash">docker build --build-arg MODEL_DIR=model-tampered -t $IMAGE:v1-tampered .
-docker push $IMAGE:v1-tampered
+<pre><code language="language-bash" class="language-bash">gcloud builds submit --config cloudbuild.yaml \
+  --substitutions=_MODEL_DIR=model-tampered,_IMAGE=$IMAGE,_TAG=v1-tampered .
 </code></pre>
-<p>Record both digests. Binary Authorization works on digests, not tags:</p>
+<p>Record both digests and save them to a file, so later steps and new tabs can use them. Binary Authorization works on digests, not tags:</p>
 <pre><code language="language-bash" class="language-bash">export GOOD_DIGEST=$(gcloud artifacts docker images describe $IMAGE:v1 \
   --format=&#39;value(image_summary.digest)&#39;)
 export BAD_DIGEST=$(gcloud artifacts docker images describe $IMAGE:v1-tampered \
   --format=&#39;value(image_summary.digest)&#39;)
 echo &#34;good: $GOOD_DIGEST&#34;
 echo &#34;bad:  $BAD_DIGEST&#34;
+
+cat &gt; ~/aisc-digests.sh &lt;&lt;EOF
+export GOOD_DIGEST=$GOOD_DIGEST
+export BAD_DIGEST=$BAD_DIGEST
+EOF
 </code></pre>
-<aside class="special"><p> If Cloud Shell runs out of disk during <code>docker build</code>, run <code>docker system prune -af</code> and retry, or build with Cloud Build (<code>gcloud builds submit</code>). </p>
-</aside>
+<p>The two digests must be different. The tampered image is now in your registry, just as it could be in a real incident. The next steps make sure it can never run.</p>
 
 
       </google-codelab-step>
     
       <google-codelab-step label="Create the attestor and attest the verified image" duration="10">
-        <p>Create a Cloud KMS signing key for the attestor:</p>
+        <p>Load your lab variables (required in every new Cloud Shell tab):</p>
+<pre><code language="language-bash" class="language-bash">source ~/aisc-env.sh
+</code></pre>
+<p>Create a Cloud KMS signing key for the attestor. These commands print nothing when they succeed:</p>
 <pre><code language="language-bash" class="language-bash">export KEYRING=binauthz-keys
 export KEY=ai-model-attestor-key
 
@@ -294,7 +351,7 @@ gcloud beta container binauthz attestors public-keys add \
   --keyversion-key=$KEY \
   --keyversion=1
 </code></pre>
-<p>Confirm it exists:</p>
+<p>Confirm it exists. You should see exactly one entry, whose <code>resourceUri</code> ends with your good digest:</p>
 <pre><code language="language-bash" class="language-bash">gcloud container binauthz attestations list \
   --attestor=$ATTESTOR_ID --attestor-project=$PROJECT_ID
 </code></pre>
@@ -305,7 +362,10 @@ gcloud beta container binauthz attestors public-keys add \
       </google-codelab-step>
     
       <google-codelab-step label="Install k8s-aibom" duration="6">
-        <p>Install k8s-aibom <strong>before</strong> you lock down admission so you can see its image in the cluster. The CRDs chart is installed first so later Helm upgrades work cleanly.</p>
+        <p>Load your lab variables (required in every new Cloud Shell tab):</p>
+<pre><code language="language-bash" class="language-bash">source ~/aisc-env.sh
+</code></pre>
+<p>Install k8s-aibom <strong>before</strong> you lock down admission so you can see its image in the cluster. The CRDs chart is installed first so later Helm upgrades work cleanly.</p>
 <pre><code language="language-bash" class="language-bash">helm install k8s-aibom-crds oci://ghcr.io/googlecloudplatform/charts/k8s-aibom-crds \
   --version 1.6.2 --namespace k8s-aibom-system --create-namespace
 
@@ -332,7 +392,10 @@ kubectl label namespace inference aibom.k8saibom.dev/enabled=true
       </google-codelab-step>
     
       <google-codelab-step label="Enforce Binary Authorization" duration="5">
-        <p>Write a policy that requires your attestor for every image, except Google-maintained GKE system images (<code>globalPolicyEvaluationMode: ENABLE</code>) and the k8s-aibom controller:</p>
+        <p>Load your lab variables (required in every new Cloud Shell tab):</p>
+<pre><code language="language-bash" class="language-bash">source ~/aisc-env.sh
+</code></pre>
+<p>Write a policy that requires your attestor for every image, except Google-maintained GKE system images (<code>globalPolicyEvaluationMode: ENABLE</code>) and the k8s-aibom controller:</p>
 <pre><code language="language-bash" class="language-bash">cat &gt; binauthz-policy.yaml &lt;&lt;EOF
 globalPolicyEvaluationMode: ENABLE
 admissionWhitelistPatterns:
@@ -354,7 +417,10 @@ gcloud container binauthz policy import binauthz-policy.yaml
       </google-codelab-step>
     
       <google-codelab-step label="Deploy and test admission" duration="10">
-        <h2 is-upgraded>The tampered image is denied</h2>
+        <p>Load your lab variables (required in every new Cloud Shell tab):</p>
+<pre><code language="language-bash" class="language-bash">source ~/aisc-env.sh
+</code></pre>
+<h2 is-upgraded>The tampered image is denied</h2>
 <pre><code language="language-bash" class="language-bash">kubectl run tampered-test -n inference --image=&#34;$IMAGE@$BAD_DIGEST&#34;
 </code></pre>
 <p>Expected: the request is rejected with an error that says the image was <strong>denied by Binary Authorization</strong> because it has no attestation from <code>ai-model-attestor</code>.</p>
@@ -435,7 +501,10 @@ protoPayload.response.reason=&#34;VIOLATES_POLICY&#34;
       </google-codelab-step>
     
       <google-codelab-step label="Generate the runtime AI-BOM" duration="7">
-        <p>k8s-aibom has been watching the <code>inference</code> namespace. List what it found:</p>
+        <p>Load your lab variables (required in every new Cloud Shell tab):</p>
+<pre><code language="language-bash" class="language-bash">source ~/aisc-env.sh
+</code></pre>
+<p>k8s-aibom has been watching the <code>inference</code> namespace. List what it found:</p>
 <pre><code language="language-bash" class="language-bash">kubectl aibom summary -n inference
 kubectl get aibom -n inference
 </code></pre>
@@ -491,7 +560,10 @@ jq &#39;.specVersion, (.components[] | {type, name, version})&#39; ai-bom.json
       </google-codelab-step>
     
       <google-codelab-step label="Clean up" duration="3">
-        <p>The simplest option is to delete the project. Otherwise, remove each resource:</p>
+        <p>Load your lab variables (required in every new Cloud Shell tab):</p>
+<pre><code language="language-bash" class="language-bash">source ~/aisc-env.sh
+</code></pre>
+<p>The simplest option is to delete the project. Otherwise, remove each resource:</p>
 <pre><code language="language-bash" class="language-bash">gcloud container clusters delete $CLUSTER_NAME --zone=$ZONE --quiet
 gcloud artifacts repositories delete $REPO --location=$REGION --quiet
 
@@ -511,7 +583,7 @@ gcloud container binauthz policy import default-policy.yaml
 gcloud kms keys versions destroy 1 \
   --key=$KEY --keyring=$KEYRING --location=global --quiet
 
-rm -rf ~/aisc ~/aisc-venv
+rm -rf ~/aisc ~/aisc-venv ~/aisc-env.sh ~/aisc-digests.sh
 </code></pre>
 <aside class="special"><p> Cloud KMS key rings and keys cannot be deleted. Destroying the key version stops billing for it. </p>
 </aside>
